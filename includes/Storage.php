@@ -26,6 +26,8 @@ class ChatBox_Storage
         'mentions' => [],
         'alerts' => [],
         'keyword_subscriptions' => [],
+        'user_settings' => [],
+        'attachments' => [],
         'webhooks' => [],
         'moderation' => [],
         'meta' => [
@@ -302,7 +304,7 @@ class ChatBox_Storage
     public static function clearLogs(): int
     {
         self::ensureReady();
-        $files = ['event.log', 'storage.log'];
+        $files = ['event.log', 'storage.log', 'threat.log'];
         $n = 0;
         foreach ($files as $file) {
             $path = self::LOG_DIR . '/' . $file;

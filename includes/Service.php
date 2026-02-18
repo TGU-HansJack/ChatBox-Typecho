@@ -10,7 +10,11 @@ class ChatBox_Service
 {
     private const ONLINE_TTL = 120;
     private const TYPING_TTL = 8;
+    private const ATTACHMENT_TTL = 604800; // 7 days
+    private const ATTACHMENT_QUOTA = 1073741824; // 1 GiB per user
     private static bool $bootstrapped = false;
+    private static array $userSettingsCache = [];
+    private static array $userSummaryCache = [];
 
     public static function normalizeConfig(array $cfg): array
     {
@@ -111,11 +115,20 @@ class ChatBox_Service
 
     public static function viewerPayload(array $viewer): array
     {
+        $uid = (int) ($viewer['uid'] ?? 0);
+        $avatar = (string) ($viewer['avatar'] ?? '');
+        if ($uid > 0) {
+            $settings = self::userSettings($uid);
+            $override = (string) ($settings['avatarUrl'] ?? '');
+            if ($override !== '') {
+                $avatar = $override;
+            }
+        }
         return [
-            'uid' => (int) ($viewer['uid'] ?? 0),
+            'uid' => $uid,
             'isLogin' => !empty($viewer['isLogin']),
             'screenName' => (string) ($viewer['screenName'] ?? '访客'),
-            'avatar' => (string) ($viewer['avatar'] ?? ''),
+            'avatar' => $avatar,
             'isAdmin' => !empty($viewer['isAdmin']),
         ];
     }
@@ -338,10 +351,14 @@ class ChatBox_Service
             if ($uid > 0) {
                 $isJoined = in_array($uid, $members, true)
                     || !empty($channel['isDefault'])
-                    || (string) ($channel['type'] ?? '') === 'post';
+                    ;
             }
             if ((string) ($channel['type'] ?? '') === 'post' && $postCid > 0 && (int) ($channel['postCid'] ?? 0) === $postCid) {
-                $isJoined = true;
+                // Guest can read post-room without "joining" and should not see a "join" button.
+                // Logged-in users join/leave works like normal channels (membership controls joined list).
+                if ($uid <= 0) {
+                    $isJoined = true;
+                }
             }
 
             $item = [
@@ -412,7 +429,7 @@ class ChatBox_Service
                         break;
                     }
                 }
-                $peer = ChatBox_Util::userSummaryByUid($peerUid);
+                $peer = self::userSummary($peerUid);
                 $title = (string) ($peer['screenName'] ?? ('用户#' . $peerUid));
                 $avatar = (string) ($peer['avatar'] ?? $avatar);
             }
@@ -438,6 +455,11 @@ class ChatBox_Service
     {
         if ($postCid > 0) {
             foreach ((array) ($channelsBundle['joined'] ?? []) as $row) {
+                if ((int) ($row['postCid'] ?? 0) === $postCid) {
+                    return (string) ($row['conversationId'] ?? '');
+                }
+            }
+            foreach ((array) ($channelsBundle['browse'] ?? []) as $row) {
                 if ((int) ($row['postCid'] ?? 0) === $postCid) {
                     return (string) ($row['conversationId'] ?? '');
                 }
@@ -477,7 +499,7 @@ class ChatBox_Service
                 $members = ChatBox_Util::parseIntList($membersMap[(string) $channelId] ?? []);
                 $isJoined = in_array($uid, $members, true)
                     || !empty($channel['isDefault'])
-                    || (string) ($channel['type'] ?? '') === 'post';
+                    ;
                 if ($isJoined) {
                     $ids[$convId] = $convId;
                 }
@@ -548,6 +570,16 @@ class ChatBox_Service
             if ($type === 'announcement' || $type === 'admin') {
                 return !empty($viewer['isAdmin']);
             }
+            if (!empty($viewer['isAdmin'])) {
+                return true;
+            }
+            if (!empty($channel['isDefault'])) {
+                return true;
+            }
+            $membersMap = self::channelMembersMap();
+            $channelId = (int) ($channel['id'] ?? 0);
+            $members = ChatBox_Util::parseIntList($membersMap[(string) $channelId] ?? []);
+            return in_array((int) ($viewer['uid'] ?? 0), $members, true);
         }
         return true;
     }
@@ -572,6 +604,9 @@ class ChatBox_Service
         $uid = (int) ($viewer['uid'] ?? 0);
         if ($uid <= 0) {
             return ['ok' => false, 'message' => '请先登录'];
+        }
+        if (empty($viewer['isAdmin'])) {
+            return ['ok' => false, 'message' => '仅管理员可建群'];
         }
         $memberUids = ChatBox_Util::parseIntList($memberUids);
         $memberUids[] = $uid;
@@ -602,6 +637,355 @@ class ChatBox_Service
             return $rows;
         });
         return ['ok' => true, 'conversationId' => (string) $row['id'], 'conversation' => $row];
+    }
+
+    public static function groupInfo(array $viewer, array $cfg, string $conversationId): array
+    {
+        self::bootstrap($cfg);
+        if ($conversationId === '' || strpos($conversationId, 'grp:') !== 0) {
+            return ['ok' => false, 'message' => '群聊无效'];
+        }
+        if (!self::canReadConversation($viewer, $conversationId, $cfg)) {
+            return ['ok' => false, 'message' => '你没有访问该群聊的权限'];
+        }
+
+        $conv = self::conversationById($conversationId);
+        if (!$conv || (string) ($conv['type'] ?? '') !== 'group') {
+            return ['ok' => false, 'message' => '群聊不存在'];
+        }
+
+        $members = ChatBox_Util::parseIntList($conv['memberUserIds'] ?? []);
+        $memberSummaries = [];
+        foreach ($members as $m) {
+            $u = self::userSummary((int) $m);
+            $memberSummaries[] = [
+                'uid' => (int) ($u['uid'] ?? $m),
+                'screenName' => (string) ($u['screenName'] ?? ('用户#' . $m)),
+                'avatar' => (string) ($u['avatar'] ?? ''),
+                'isAdmin' => !empty($u['isAdmin']),
+            ];
+        }
+
+        return [
+            'ok' => true,
+            'group' => [
+                'id' => (string) ($conv['id'] ?? $conversationId),
+                'title' => (string) ($conv['title'] ?? ''),
+                'ownerId' => (int) ($conv['ownerId'] ?? 0),
+                'memberCount' => count($members),
+                'members' => $memberSummaries,
+                'canManageMembers' => !empty($viewer['isAdmin']),
+                'canDissolve' => !empty($viewer['isAdmin']),
+            ],
+        ];
+    }
+
+    public static function leaveGroup(array $viewer, array $cfg, string $conversationId): array
+    {
+        self::bootstrap($cfg);
+        $uid = (int) ($viewer['uid'] ?? 0);
+        if ($uid <= 0) {
+            return ['ok' => false, 'message' => '请先登录'];
+        }
+        if ($conversationId === '' || strpos($conversationId, 'grp:') !== 0) {
+            return ['ok' => false, 'message' => '群聊无效'];
+        }
+        if (!self::canReadConversation($viewer, $conversationId, $cfg)) {
+            return ['ok' => false, 'message' => '你没有访问该群聊的权限'];
+        }
+
+        $updated = false;
+        ChatBox_Storage::update('conversations', [], function ($rows) use ($conversationId, $uid, &$updated) {
+            if (!is_array($rows)) {
+                return [];
+            }
+            foreach ($rows as $idx => $row) {
+                if ((string) ($row['id'] ?? '') !== $conversationId) {
+                    continue;
+                }
+                if ((string) ($row['type'] ?? '') !== 'group') {
+                    return $rows;
+                }
+                $members = ChatBox_Util::parseIntList($row['memberUserIds'] ?? []);
+                if (!in_array($uid, $members, true)) {
+                    return $rows;
+                }
+                $next = [];
+                foreach ($members as $m) {
+                    if ($m !== $uid) {
+                        $next[$m] = $m;
+                    }
+                }
+                $next = array_values($next);
+                if (count($next) <= 0) {
+                    // No members left; remove the conversation record.
+                    array_splice($rows, $idx, 1);
+                    $updated = true;
+                    return $rows;
+                }
+                $rows[$idx]['memberUserIds'] = $next;
+                $rows[$idx]['updatedAt'] = time();
+                if ((int) ($rows[$idx]['ownerId'] ?? 0) === $uid) {
+                    $rows[$idx]['ownerId'] = (int) ($next[0] ?? 0);
+                }
+                $updated = true;
+                return $rows;
+            }
+            return $rows;
+        });
+
+        return $updated ? ['ok' => true, 'message' => '已退出群聊'] : ['ok' => false, 'message' => '退出失败'];
+    }
+
+    public static function dissolveGroup(array $viewer, array $cfg, string $conversationId): array
+    {
+        self::bootstrap($cfg);
+        $uid = (int) ($viewer['uid'] ?? 0);
+        if ($uid <= 0) {
+            return ['ok' => false, 'message' => '请先登录'];
+        }
+        if (empty($viewer['isAdmin'])) {
+            return ['ok' => false, 'message' => '仅管理员可解散群聊'];
+        }
+        if ($conversationId === '' || strpos($conversationId, 'grp:') !== 0) {
+            return ['ok' => false, 'message' => '群聊无效'];
+        }
+
+        $removed = false;
+        ChatBox_Storage::update('conversations', [], function ($rows) use ($conversationId, &$removed) {
+            if (!is_array($rows)) {
+                return [];
+            }
+            $next = [];
+            foreach ($rows as $row) {
+                if (!is_array($row)) {
+                    continue;
+                }
+                if ((string) ($row['id'] ?? '') === $conversationId && (string) ($row['type'] ?? '') === 'group') {
+                    $removed = true;
+                    continue;
+                }
+                $next[] = $row;
+            }
+            return $next;
+        });
+
+        return $removed ? ['ok' => true, 'message' => '群聊已解散'] : ['ok' => false, 'message' => '群聊不存在'];
+    }
+
+    public static function addGroupMembers(array $viewer, array $cfg, string $conversationId, array $memberUids): array
+    {
+        self::bootstrap($cfg);
+        $uid = (int) ($viewer['uid'] ?? 0);
+        if ($uid <= 0) {
+            return ['ok' => false, 'message' => '请先登录'];
+        }
+        if (empty($viewer['isAdmin'])) {
+            return ['ok' => false, 'message' => '仅管理员可管理成员'];
+        }
+        if ($conversationId === '' || strpos($conversationId, 'grp:') !== 0) {
+            return ['ok' => false, 'message' => '群聊无效'];
+        }
+        if (!self::canReadConversation($viewer, $conversationId, $cfg)) {
+            return ['ok' => false, 'message' => '你没有访问该群聊的权限'];
+        }
+
+        $add = [];
+        foreach (ChatBox_Util::parseIntList($memberUids) as $m) {
+            if ($m <= 0) {
+                continue;
+            }
+            if ($m === $uid) {
+                continue;
+            }
+            if (!ChatBox_Util::userExists($m)) {
+                continue;
+            }
+            $add[$m] = $m;
+        }
+        $add = array_values($add);
+        if (empty($add)) {
+            return ['ok' => false, 'message' => '没有可添加的成员（请检查 UID 是否存在）'];
+        }
+
+        $updated = false;
+        ChatBox_Storage::update('conversations', [], function ($rows) use ($conversationId, $add, &$updated) {
+            if (!is_array($rows)) {
+                return [];
+            }
+            foreach ($rows as $idx => $row) {
+                if ((string) ($row['id'] ?? '') !== $conversationId) {
+                    continue;
+                }
+                if ((string) ($row['type'] ?? '') !== 'group') {
+                    return $rows;
+                }
+                $members = ChatBox_Util::parseIntList($row['memberUserIds'] ?? []);
+                foreach ($add as $m) {
+                    $members[] = (int) $m;
+                }
+                $members = ChatBox_Util::parseIntList($members);
+                $rows[$idx]['memberUserIds'] = $members;
+                $rows[$idx]['updatedAt'] = time();
+                $updated = true;
+                return $rows;
+            }
+            return $rows;
+        });
+
+        return $updated ? ['ok' => true, 'message' => '成员已添加'] : ['ok' => false, 'message' => '群聊不存在'];
+    }
+
+    public static function removeGroupMember(array $viewer, array $cfg, string $conversationId, int $memberUid): array
+    {
+        self::bootstrap($cfg);
+        $uid = (int) ($viewer['uid'] ?? 0);
+        if ($uid <= 0) {
+            return ['ok' => false, 'message' => '请先登录'];
+        }
+        if (empty($viewer['isAdmin'])) {
+            return ['ok' => false, 'message' => '仅管理员可管理成员'];
+        }
+        if ($conversationId === '' || strpos($conversationId, 'grp:') !== 0) {
+            return ['ok' => false, 'message' => '群聊无效'];
+        }
+        if ($memberUid <= 0) {
+            return ['ok' => false, 'message' => '成员无效'];
+        }
+        if (!self::canReadConversation($viewer, $conversationId, $cfg)) {
+            return ['ok' => false, 'message' => '你没有访问该群聊的权限'];
+        }
+
+        $updated = false;
+        $removed = false;
+        ChatBox_Storage::update('conversations', [], function ($rows) use ($conversationId, $memberUid, &$updated, &$removed) {
+            if (!is_array($rows)) {
+                return [];
+            }
+            foreach ($rows as $idx => $row) {
+                if ((string) ($row['id'] ?? '') !== $conversationId) {
+                    continue;
+                }
+                if ((string) ($row['type'] ?? '') !== 'group') {
+                    return $rows;
+                }
+                $members = ChatBox_Util::parseIntList($row['memberUserIds'] ?? []);
+                if (!in_array($memberUid, $members, true)) {
+                    $updated = true;
+                    return $rows;
+                }
+                $next = [];
+                foreach ($members as $m) {
+                    if ($m !== $memberUid) {
+                        $next[$m] = $m;
+                    }
+                }
+                $next = array_values($next);
+                if (count($next) <= 0) {
+                    array_splice($rows, $idx, 1);
+                    $updated = true;
+                    $removed = true;
+                    return $rows;
+                }
+                $rows[$idx]['memberUserIds'] = $next;
+                $rows[$idx]['updatedAt'] = time();
+                if ((int) ($rows[$idx]['ownerId'] ?? 0) === $memberUid) {
+                    $rows[$idx]['ownerId'] = (int) ($next[0] ?? 0);
+                }
+                $updated = true;
+                $removed = true;
+                return $rows;
+            }
+            return $rows;
+        });
+
+        if (!$updated) {
+            return ['ok' => false, 'message' => '群聊不存在'];
+        }
+        return $removed ? ['ok' => true, 'message' => '成员已移除'] : ['ok' => true, 'message' => '成员不在群聊中'];
+    }
+
+    public static function groupFiles(array $viewer, array $cfg, string $conversationId, int $limit = 200): array
+    {
+        self::bootstrap($cfg);
+        $uid = (int) ($viewer['uid'] ?? 0);
+        if ($uid <= 0) {
+            return ['ok' => false, 'message' => '请先登录'];
+        }
+        if ($conversationId === '' || strpos($conversationId, 'grp:') !== 0) {
+            return ['ok' => false, 'message' => '群聊无效'];
+        }
+        if (!self::canReadConversation($viewer, $conversationId, $cfg)) {
+            return ['ok' => false, 'message' => '你没有访问该群聊的权限'];
+        }
+
+        $limit = max(1, min(500, $limit));
+        $rows = ChatBox_Storage::readMessages($conversationId);
+        if (!is_array($rows) || empty($rows)) {
+            return ['ok' => true, 'items' => []];
+        }
+
+        // Iterate from newest to oldest to collect recent attachments fast.
+        usort($rows, function ($a, $b) {
+            return (int) ($a['id'] ?? 0) <=> (int) ($b['id'] ?? 0);
+        });
+
+        $out = [];
+        for ($i = count($rows) - 1; $i >= 0; $i--) {
+            $row = $rows[$i];
+            if (!is_array($row)) {
+                continue;
+            }
+            if (!self::messageVisibleToViewer($row, $viewer)) {
+                continue;
+            }
+            if ((string) ($row['status'] ?? 'active') !== 'active') {
+                continue;
+            }
+
+            $atts = self::normalizeAttachments(is_array($row['attachments'] ?? null) ? array_values($row['attachments']) : []);
+            if (empty($atts)) {
+                continue;
+            }
+
+            $senderId = (int) ($row['senderId'] ?? 0);
+            $senderName = (string) ($row['senderScreenName'] ?? '');
+            if ($senderId > 0 && $senderName === '') {
+                $u = self::userSummary($senderId);
+                $senderName = (string) ($u['screenName'] ?? ('用户#' . $senderId));
+            }
+
+            $createdAt = (int) ($row['createdAt'] ?? 0);
+            $createdAtText = ChatBox_Util::formatTime($createdAt);
+            foreach ($atts as $a) {
+                $path = (string) ($a['path'] ?? '');
+                if ($path === '') {
+                    continue;
+                }
+                $full = self::attachmentFsPath($path);
+                if ($full === '' || !self::attachmentIsAccessible($path, $full)) {
+                    continue;
+                }
+                $out[] = [
+                    'id' => (string) ($a['id'] ?? ''),
+                    'name' => (string) ($a['name'] ?? ''),
+                    'url' => (string) ($a['url'] ?? ''),
+                    'kind' => (string) ($a['kind'] ?? 'file'),
+                    'size' => (int) ($a['size'] ?? 0),
+                    'mime' => (string) ($a['mime'] ?? ''),
+                    'senderId' => $senderId,
+                    'senderScreenName' => $senderName,
+                    'messageId' => (int) ($row['id'] ?? 0),
+                    'createdAt' => $createdAt,
+                    'createdAtText' => $createdAtText,
+                ];
+                if (count($out) >= $limit) {
+                    break 2;
+                }
+            }
+        }
+
+        return ['ok' => true, 'items' => $out];
     }
 
     public static function joinChannel(array $viewer, int $channelId, array $cfg): array
@@ -673,44 +1057,35 @@ class ChatBox_Service
         $channels = self::listChannelsForViewer($viewer, $cfg, $postCid);
         $sessions = self::listSessions($viewer);
         $activeConversationId = self::pickInitialConversation($viewer, $channels, $sessions, $postCid);
-        if ((int) ($viewer['uid'] ?? 0) > 0 && $activeConversationId !== '') {
-            self::touchOnline((int) $viewer['uid'], $activeConversationId);
-        }
+	        if ((int) ($viewer['uid'] ?? 0) > 0 && $activeConversationId !== '' && self::canReadConversation($viewer, $activeConversationId, $cfg)) {
+	            self::touchOnline((int) $viewer['uid'], $activeConversationId);
+	        }
 
         $messages = [];
         $lastMessageId = 0;
+        $hasMore = false;
         if ($activeConversationId !== '') {
             $list = self::listMessages($viewer, $activeConversationId, 1, (int) $cfg['messagesPerPage'], 0);
             $messages = $list['messages'];
             $lastMessageId = (int) ($list['lastMessageId'] ?? 0);
+            $hasMore = !empty($list['hasMore']);
             if ((int) ($viewer['uid'] ?? 0) > 0 && $lastMessageId > 0) {
                 self::markRead((int) $viewer['uid'], $activeConversationId, $lastMessageId);
             }
         }
 
-        $userPicker = [];
-        foreach (ChatBox_Util::listUsers() as $u) {
-            $uid = (int) ($u['uid'] ?? 0);
-            if ($uid <= 0 || $uid === (int) ($viewer['uid'] ?? 0)) {
-                continue;
-            }
-            $userPicker[] = [
-                'uid' => $uid,
-                'screenName' => (string) ($u['screenName'] ?? ''),
-                'avatar' => (string) ($u['avatar'] ?? ''),
-                'isAdmin' => !empty($u['isAdmin']),
-            ];
-        }
-
         $unread = (int) ($viewer['uid'] ?? 0) > 0 ? self::conversationUnreadMap((int) $viewer['uid'], $viewer) : [];
 
-        return [
-            'ok' => true,
-            'viewer' => self::viewerPayload($viewer),
-            'channels' => $channels,
-            'sessions' => $sessions,
+	        return [
+	            'ok' => true,
+	            'serverNow' => time(),
+	            'viewer' => self::viewerPayload($viewer),
+	            'viewerSettings' => (int) ($viewer['uid'] ?? 0) > 0 ? self::userSettings((int) $viewer['uid']) : ['avatarUrl' => ''],
+	            'channels' => $channels,
+	            'sessions' => $sessions,
             'activeConversationId' => $activeConversationId,
             'messages' => $messages,
+            'hasMore' => $hasMore,
             'lastMessageId' => $lastMessageId,
             'onlineCount' => $activeConversationId !== '' ? self::onlineCount($activeConversationId) : 0,
             'typingUsers' => $activeConversationId !== '' ? self::typingUsers($activeConversationId, (int) ($viewer['uid'] ?? 0)) : [],
@@ -719,7 +1094,6 @@ class ChatBox_Service
             'mentionUnread' => (int) ($viewer['uid'] ?? 0) > 0 ? self::mentionUnread((int) $viewer['uid']) : 0,
             'alertUnread' => (int) ($viewer['uid'] ?? 0) > 0 ? self::alertUnread((int) $viewer['uid']) : 0,
             'keywordSubscriptions' => (int) ($viewer['uid'] ?? 0) > 0 ? self::keywordSubscriptions((int) $viewer['uid']) : [],
-            'userPicker' => $userPicker,
             'features' => [
                 'guestMode' => (string) ($cfg['guestMode'] ?? 'readonly'),
                 'pollInterval' => (int) ($cfg['pollInterval'] ?? 4),
@@ -735,29 +1109,38 @@ class ChatBox_Service
         ];
     }
 
-    public static function poll(array $viewer, array $cfg, string $conversationId, int $afterMessageId = 0): array
-    {
-        self::bootstrap($cfg);
-        if ((int) ($viewer['uid'] ?? 0) > 0 && $conversationId !== '') {
-            self::touchOnline((int) $viewer['uid'], $conversationId);
-        }
-        $messages = [];
-        $lastMessageId = max(0, $afterMessageId);
-        if ($conversationId !== '' && self::canReadConversation($viewer, $conversationId, $cfg)) {
-            $rows = self::listMessages($viewer, $conversationId, 1, 100, max(0, $afterMessageId));
-            $messages = $rows['messages'];
-            $lastMessageId = max($afterMessageId, (int) ($rows['lastMessageId'] ?? 0));
-        }
-        return [
-            'ok' => true,
-            'messages' => $messages,
-            'lastMessageId' => $lastMessageId,
-            'onlineCount' => $conversationId !== '' ? self::onlineCount($conversationId) : 0,
-            'typingUsers' => $conversationId !== '' ? self::typingUsers($conversationId, (int) ($viewer['uid'] ?? 0)) : [],
-            'unread' => (int) ($viewer['uid'] ?? 0) > 0 ? self::conversationUnreadMap((int) $viewer['uid'], $viewer) : [],
-            'globalUnread' => (int) ($viewer['uid'] ?? 0) > 0 ? self::globalUnread((int) $viewer['uid'], $viewer) : 0,
-            'mentionUnread' => (int) ($viewer['uid'] ?? 0) > 0 ? self::mentionUnread((int) $viewer['uid']) : 0,
-            'alertUnread' => (int) ($viewer['uid'] ?? 0) > 0 ? self::alertUnread((int) $viewer['uid']) : 0,
+		    public static function poll(array $viewer, array $cfg, string $conversationId, int $afterMessageId = 0, int $afterUpdatedAt = 0): array
+		    {
+		        self::bootstrap($cfg);
+		        $now = time();
+		        $messages = [];
+		        $mutations = [];
+		        $lastMessageId = max(0, $afterMessageId);
+		        $canRead = $conversationId !== '' && self::canReadConversation($viewer, $conversationId, $cfg);
+		        if ($canRead && (int) ($viewer['uid'] ?? 0) > 0) {
+		            self::touchOnline((int) $viewer['uid'], $conversationId);
+		        }
+		        if ($canRead) {
+		            $rows = self::listMessages($viewer, $conversationId, 1, 100, max(0, $afterMessageId));
+		            $messages = $rows['messages'];
+		            $lastMessageId = max($afterMessageId, (int) ($rows['lastMessageId'] ?? 0));
+		            if ($afterUpdatedAt > 0) {
+		                $mutations = self::listMessageMutations($viewer, $conversationId, max(0, $afterMessageId), $afterUpdatedAt);
+		            }
+		        }
+		        return [
+		            'ok' => true,
+		            'serverNow' => $now,
+		            'messages' => $messages,
+		            'mutations' => $mutations,
+		            'lastMessageId' => $lastMessageId,
+		            'lastUpdatedAt' => $now,
+		            'onlineCount' => $canRead ? self::onlineCount($conversationId) : 0,
+		            'typingUsers' => $canRead ? self::typingUsers($conversationId, (int) ($viewer['uid'] ?? 0)) : [],
+		            'unread' => (int) ($viewer['uid'] ?? 0) > 0 ? self::conversationUnreadMap((int) $viewer['uid'], $viewer) : [],
+		            'globalUnread' => (int) ($viewer['uid'] ?? 0) > 0 ? self::globalUnread((int) $viewer['uid'], $viewer) : 0,
+	            'mentionUnread' => (int) ($viewer['uid'] ?? 0) > 0 ? self::mentionUnread((int) $viewer['uid']) : 0,
+	            'alertUnread' => (int) ($viewer['uid'] ?? 0) > 0 ? self::alertUnread((int) $viewer['uid']) : 0,
             'pendingModeration' => !empty($viewer['isAdmin']) ? count(self::pendingModeration()) : 0,
         ];
     }
@@ -773,13 +1156,14 @@ class ChatBox_Service
         if ((int) ($viewer['uid'] ?? 0) > 0 && $last > 0) {
             self::markRead((int) $viewer['uid'], $conversationId, $last);
         }
-        return [
-            'ok' => true,
-            'messages' => $rows['messages'],
-            'hasMore' => !empty($rows['hasMore']),
-            'lastMessageId' => $last,
-            'onlineCount' => self::onlineCount($conversationId),
-        ];
+	        return [
+	            'ok' => true,
+	            'serverNow' => time(),
+	            'messages' => $rows['messages'],
+	            'hasMore' => !empty($rows['hasMore']),
+	            'lastMessageId' => $last,
+	            'onlineCount' => self::onlineCount($conversationId),
+	        ];
     }
 
     public static function sendMessage(array $viewer, array $cfg, string $conversationId, string $content, array $attachments = [], int $replyTo = 0, string $source = 'web'): array
@@ -790,6 +1174,19 @@ class ChatBox_Service
             return ['ok' => false, 'message' => '请先登录再发送消息'];
         }
         if (!self::canWriteConversation($viewer, $conversationId, $cfg)) {
+            if (strpos($conversationId, 'ch:') === 0) {
+                $channel = self::channelById((int) substr($conversationId, 3));
+                if ($channel) {
+                    $type = (string) ($channel['type'] ?? 'public');
+                    if ($type === 'announcement') {
+                        return ['ok' => false, 'message' => '公告频道仅管理员可发言'];
+                    }
+                    if ($type === 'admin') {
+                        return ['ok' => false, 'message' => '管理频道仅管理员可发言'];
+                    }
+                    return ['ok' => false, 'message' => '请先加入频道后发言'];
+                }
+            }
             return ['ok' => false, 'message' => '你没有发送权限'];
         }
         $ban = self::banInfo($uid);
@@ -819,13 +1216,19 @@ class ChatBox_Service
         }
 
         $mentions = ChatBox_Util::parseMentions($content, ChatBox_Util::buildMentionIndex(ChatBox_Util::listUsers()));
+        $senderAvatar = (string) ($viewer['avatar'] ?? '');
+        $settings = self::userSettings($uid);
+        if (!empty($settings['avatarUrl'])) {
+            $senderAvatar = (string) $settings['avatarUrl'];
+        }
         $message = [
             'id' => ChatBox_Storage::nextId('nextMessageId'),
             'conversationId' => $conversationId,
             'senderId' => $uid,
             'senderName' => (string) ($viewer['name'] ?? ''),
             'senderScreenName' => (string) ($viewer['screenName'] ?? ''),
-            'senderAvatar' => (string) ($viewer['avatar'] ?? ''),
+            'senderIsAdmin' => !empty($viewer['isAdmin']) ? 1 : 0,
+            'senderAvatar' => $senderAvatar,
             'content' => $content,
             'format' => !empty($cfg['enableMarkdown']) ? 'markdown' : 'plain',
             'attachments' => $attachments,
@@ -938,18 +1341,83 @@ class ChatBox_Service
         foreach ($slice as $msg) {
             $payload[] = self::formatMessage($msg, $viewer);
         }
-        return [
-            'messages' => $payload,
-            'hasMore' => $offset > 0,
-            'lastMessageId' => $lastMessageId,
-        ];
-    }
+	        return [
+	            'messages' => $payload,
+	            'hasMore' => $offset > 0,
+	            'lastMessageId' => $lastMessageId,
+	        ];
+	    }
 
-    private static function messageVisibleToViewer(array $message, array $viewer): bool
-    {
-        $status = (string) ($message['status'] ?? 'active');
-        if (in_array($status, ['active', 'recalled'], true)) {
-            return true;
+	    private static function listMessageMutations(array $viewer, string $conversationId, int $afterMessageId, int $afterUpdatedAt): array
+	    {
+	        if ($conversationId === '' || $afterUpdatedAt <= 0) {
+	            return [];
+	        }
+
+	        // updatedAt is stored in seconds. Use an overlap window to avoid missing updates that happen
+	        // in the same second as the last poll response.
+	        $threshold = max(0, $afterUpdatedAt - 2);
+	        $rows = ChatBox_Storage::readMessages($conversationId);
+	        if (!is_array($rows) || empty($rows)) {
+	            return [];
+	        }
+
+	        $out = [];
+	        foreach ($rows as $row) {
+	            if (!is_array($row)) {
+	                continue;
+	            }
+	            $id = (int) ($row['id'] ?? 0);
+	            if ($id <= 0) {
+	                continue;
+	            }
+	            // Keep "new messages" in the normal `messages` channel; mutations are for already-known rows.
+	            if ($afterMessageId > 0 && $id > $afterMessageId) {
+	                continue;
+	            }
+	            $updatedAt = (int) ($row['updatedAt'] ?? 0);
+	            if ($updatedAt <= $threshold) {
+	                continue;
+	            }
+
+	            $status = (string) ($row['status'] ?? 'active');
+	            if ($status === 'deleted') {
+	                // Deleted messages are not visible, but clients must remove them without refreshing.
+	                $out[] = [
+	                    'id' => $id,
+	                    'conversationId' => $conversationId,
+	                    'status' => 'deleted',
+	                    'updatedAt' => $updatedAt,
+	                ];
+	                continue;
+	            }
+
+	            if (!self::messageVisibleToViewer($row, $viewer)) {
+	                continue;
+	            }
+	            $out[] = self::formatMessage($row, $viewer);
+	        }
+
+	        // Keep response small & stable.
+	        usort($out, function ($a, $b) {
+	            $ua = (int) ($a['updatedAt'] ?? 0);
+	            $ub = (int) ($b['updatedAt'] ?? 0);
+	            if ($ua !== $ub) {
+	                return $ua <=> $ub;
+	            }
+	            return (int) ($a['id'] ?? 0) <=> (int) ($b['id'] ?? 0);
+	        });
+	        if (count($out) > 120) {
+	            $out = array_slice($out, -120);
+	        }
+	        return $out;
+	    }
+
+	    private static function messageVisibleToViewer(array $message, array $viewer): bool
+	    {
+	        $status = (string) ($message['status'] ?? 'active');
+	        if (in_array($status, ['active', 'recalled'], true)) {
+	            return true;
         }
         if ($status === 'pending' || $status === 'rejected') {
             if (!empty($viewer['isAdmin'])) {
@@ -975,7 +1443,18 @@ class ChatBox_Service
 
         if ($status === 'recalled') {
             $contentHtml = '';
-            $systemText = trim($senderName !== '' ? ($senderName . ' 撤回一个消息 ' . $updatedAtText) : ('撤回一个消息 ' . $updatedAtText));
+            $senderId = (int) ($msg['senderId'] ?? 0);
+            $byUid = (int) ($msg['recalledBy'] ?? 0);
+            $byName = (string) ($msg['recalledByScreenName'] ?? '');
+            $byIsAdmin = !empty($msg['recalledByIsAdmin']);
+            if ($byUid > 0 && $senderId > 0 && $byUid !== $senderId && $byIsAdmin) {
+                $adminName = trim($byName) !== '' ? trim($byName) : ('管理员#' . $byUid);
+                $targetName = trim($senderName) !== '' ? trim($senderName) : ('用户#' . $senderId);
+                $systemText = trim($adminName . '管理员撤回' . $targetName . '的消息 ' . $updatedAtText);
+            } else {
+                $name = trim($senderName) !== '' ? trim($senderName) : (trim($byName) !== '' ? trim($byName) : '用户');
+                $systemText = trim($name . ' 撤回一个消息 ' . $updatedAtText);
+            }
         } elseif ($status === 'deleted') {
             $contentHtml = '';
         } elseif ($status === 'rejected') {
@@ -991,25 +1470,50 @@ class ChatBox_Service
         if ($replyTo > 0) {
             $replyMsg = self::messageById((string) ($msg['conversationId'] ?? ''), $replyTo);
             if ($replyMsg) {
+                $replyStatus = (string) ($replyMsg['status'] ?? 'active');
+                $replyAttachments = self::normalizeAttachments(is_array($replyMsg['attachments'] ?? null) ? array_values($replyMsg['attachments']) : []);
+                $replyAttachmentsLite = [];
+                foreach (array_slice($replyAttachments, 0, 3) as $a) {
+                    $replyAttachmentsLite[] = [
+                        'kind' => (string) ($a['kind'] ?? 'file'),
+                        'name' => (string) ($a['name'] ?? ''),
+                        'size' => (int) ($a['size'] ?? 0),
+                        'url' => ChatBox_Util::cut((string) ($a['url'] ?? ''), 600),
+                        'mime' => ChatBox_Util::cut((string) ($a['mime'] ?? ''), 80),
+                    ];
+                }
                 $replySnippet = [
                     'id' => (int) ($replyMsg['id'] ?? 0),
                     'senderScreenName' => (string) ($replyMsg['senderScreenName'] ?? ''),
                     'content' => ChatBox_Util::cut((string) ($replyMsg['content'] ?? ''), 80),
+                    'status' => $replyStatus,
+                    'attachments' => $replyAttachmentsLite,
+                    'attachmentsCount' => count($replyAttachments),
                 ];
             }
         }
 
-        return [
-            'id' => (int) ($msg['id'] ?? 0),
-            'conversationId' => (string) ($msg['conversationId'] ?? ''),
-            'senderId' => (int) ($msg['senderId'] ?? 0),
+        $attachments = self::normalizeAttachments(is_array($msg['attachments'] ?? null) ? array_values($msg['attachments']) : []);
+        $senderId = (int) ($msg['senderId'] ?? 0);
+        $senderAvatar = (string) ($msg['senderAvatar'] ?? '');
+        if ($senderId > 0) {
+            $u = self::userSummary($senderId);
+            if (!empty($u['avatar'])) {
+                $senderAvatar = (string) $u['avatar'];
+            }
+        }
+
+	        return [
+	            'id' => (int) ($msg['id'] ?? 0),
+	            'conversationId' => (string) ($msg['conversationId'] ?? ''),
+	            'senderId' => $senderId,
             'senderScreenName' => (string) ($msg['senderScreenName'] ?? ''),
-            'senderAvatar' => (string) ($msg['senderAvatar'] ?? ''),
+            'senderAvatar' => $senderAvatar,
             'content' => $content,
             'contentHtml' => $contentHtml,
             'format' => $format,
             'status' => $status,
-            'attachments' => is_array($msg['attachments'] ?? null) ? array_values($msg['attachments']) : [],
+            'attachments' => $attachments,
             'replyTo' => $replyTo,
             'replySnippet' => $replySnippet,
             'mentions' => ChatBox_Util::parseIntList($msg['mentions'] ?? []),
@@ -1019,11 +1523,52 @@ class ChatBox_Service
             'createdAtText' => $createdAtText,
             'updatedAtText' => $updatedAtText,
             'systemText' => $systemText,
-            'isOwn' => (int) ($viewer['uid'] ?? 0) > 0 && (int) ($viewer['uid'] ?? 0) === (int) ($msg['senderId'] ?? 0),
-            'canManage' => $status === 'active'
-                && (!empty($viewer['isAdmin']) || ((int) ($viewer['uid'] ?? 0) > 0 && (int) ($viewer['uid'] ?? 0) === (int) ($msg['senderId'] ?? 0))),
-        ];
-    }
+	            'isOwn' => (int) ($viewer['uid'] ?? 0) > 0 && (int) ($viewer['uid'] ?? 0) === (int) ($msg['senderId'] ?? 0),
+	            'canRecall' => (function () use ($status, $viewer, $senderId, $msg) {
+	                if ($status !== 'active') {
+	                    return false;
+	                }
+                $uid = (int) ($viewer['uid'] ?? 0);
+                if ($uid <= 0) {
+                    return false;
+                }
+                if ($uid === $senderId) {
+                    return true;
+                }
+                if (empty($viewer['isAdmin'])) {
+                    return false;
+                }
+                // Admins can recall others' messages, but cannot recall other admins' messages.
+                $senderIsAdmin = false;
+                if (isset($msg['senderIsAdmin'])) {
+                    $senderIsAdmin = !empty($msg['senderIsAdmin']);
+                } elseif ($senderId > 0) {
+                    $u = self::userSummary($senderId);
+                    $senderIsAdmin = !empty($u['isAdmin']);
+                }
+	                return !$senderIsAdmin;
+	            })(),
+	            'canDelete' => $status === 'active' && !empty($viewer['isAdmin']),
+	            'canEdit' => (function () use ($status, $viewer, $msg) {
+	                if ($status !== 'active') {
+	                    return false;
+	                }
+	                if (empty($viewer['isAdmin'])) {
+	                    return false;
+	                }
+	                $conversationId = (string) ($msg['conversationId'] ?? '');
+	                if (strpos($conversationId, 'ch:') !== 0) {
+	                    return false;
+	                }
+	                $channelId = (int) substr($conversationId, 3);
+	                if ($channelId <= 0) {
+	                    return false;
+	                }
+	                $ch = self::channelById($channelId);
+	                return is_array($ch) && (string) ($ch['type'] ?? '') === 'announcement';
+	            })(),
+	        ];
+	    }
 
     private static function messageById(string $conversationId, int $messageId): ?array
     {
@@ -1046,20 +1591,446 @@ class ChatBox_Service
                 continue;
             }
             $path = trim((string) ($item['path'] ?? ''));
+            $path = str_replace('\\', '/', $path);
+            $path = ltrim($path, '/');
+            if ($path === '' || strpos($path, 'storage/uploads/') !== 0) {
+                // Fallback: allow clients to send only url; try to infer `path` from it.
+                $urlRaw = trim((string) ($item['url'] ?? ''));
+                if ($urlRaw !== '') {
+                    $urlRaw = str_replace('&amp;', '&', $urlRaw);
+                    $parts = @parse_url($urlRaw);
+                    if (is_array($parts) && !empty($parts['query'])) {
+                        $q = [];
+                        @parse_str((string) $parts['query'], $q);
+                        if (isset($q['path'])) {
+                            $path = trim((string) $q['path']);
+                        }
+                    }
+                    if (($path === '' || strpos($path, 'storage/uploads/') !== 0) && preg_match('#storage/uploads/[^\\s\\?\\#]+#', $urlRaw, $m)) {
+                        $path = (string) $m[0];
+                    }
+                    $path = str_replace('\\', '/', $path);
+                    $path = ltrim($path, '/');
+                }
+            }
             if ($path === '' || strpos($path, 'storage/uploads/') !== 0) {
                 continue;
             }
+            $url = ChatBox_Util::actionUrl(['do' => 'file', 'path' => $path]);
             $out[] = [
                 'id' => (string) ($item['id'] ?? ChatBox_Util::randomHex(10)),
                 'name' => ChatBox_Util::cut((string) ($item['name'] ?? 'file'), 120),
                 'path' => $path,
-                'url' => (string) ($item['url'] ?? ChatBox_Util::pluginUrl($path)),
+                'url' => $url,
                 'mime' => ChatBox_Util::cut((string) ($item['mime'] ?? ''), 80),
                 'size' => (int) ($item['size'] ?? 0),
                 'kind' => (string) ($item['kind'] ?? 'file'),
             ];
         }
         return $out;
+    }
+
+    private static function normalizeAttachmentIndex($raw): array
+    {
+        if (!is_array($raw)) {
+            return [];
+        }
+        $keys = array_keys($raw);
+        $isList = $keys === range(0, count($keys) - 1);
+        $map = [];
+        if ($isList) {
+            foreach ($raw as $it) {
+                if (!is_array($it)) {
+                    continue;
+                }
+                $path = trim((string) ($it['path'] ?? ''));
+                $path = str_replace('\\', '/', $path);
+                $path = ltrim($path, '/');
+                if ($path === '' || strpos($path, 'storage/uploads/') !== 0) {
+                    continue;
+                }
+                $it['path'] = $path;
+                $map[$path] = $it;
+            }
+            return $map;
+        }
+        foreach ($raw as $k => $it) {
+            if (!is_array($it)) {
+                continue;
+            }
+            $path = trim((string) ($it['path'] ?? $k));
+            $path = str_replace('\\', '/', $path);
+            $path = ltrim($path, '/');
+            if ($path === '' || strpos($path, 'storage/uploads/') !== 0) {
+                continue;
+            }
+            $it['path'] = $path;
+            $map[$path] = $it;
+        }
+        return $map;
+    }
+
+    private static function attachmentsIndex(): array
+    {
+        $rows = ChatBox_Storage::read('attachments', []);
+        return self::normalizeAttachmentIndex($rows);
+    }
+
+    private static function updateAttachmentsIndex(callable $callback): array
+    {
+        return ChatBox_Storage::update('attachments', [], function ($rows) use ($callback) {
+            $rows = self::normalizeAttachmentIndex($rows);
+            $next = $callback($rows);
+            return self::normalizeAttachmentIndex($next);
+        });
+    }
+
+    private static function normalizeAttachmentPath(string $path): string
+    {
+        $path = str_replace('\\', '/', trim($path));
+        $path = ltrim($path, '/');
+        if ($path === '' || strpos($path, 'storage/uploads/') !== 0) {
+            return '';
+        }
+        return $path;
+    }
+
+    private static function attachmentFsPath(string $path): string
+    {
+        $path = self::normalizeAttachmentPath($path);
+        if ($path === '') {
+            return '';
+        }
+        $sub = substr($path, strlen('storage/uploads/'));
+        if ($sub === '' || strpos($sub, '..') !== false) {
+            return '';
+        }
+        $baseDir = ChatBox_Storage::uploadDir();
+        $baseReal = realpath($baseDir);
+        if (!$baseReal) {
+            return '';
+        }
+        $full = $baseDir . '/' . $sub;
+        $dirReal = realpath(dirname($full));
+        if (!$dirReal || strpos($dirReal, $baseReal) !== 0) {
+            return '';
+        }
+        return $full;
+    }
+
+    private static function attachmentMeta(string $path): ?array
+    {
+        $path = self::normalizeAttachmentPath($path);
+        if ($path === '') {
+            return null;
+        }
+        $idx = self::attachmentsIndex();
+        if (!isset($idx[$path]) || !is_array($idx[$path])) {
+            return null;
+        }
+        $meta = $idx[$path];
+        $meta['path'] = $path;
+        return $meta;
+    }
+
+    private static function attachmentIsExpiredMeta(array $meta, int $now): bool
+    {
+        $expiresAt = (int) ($meta['expiresAt'] ?? 0);
+        return $expiresAt > 0 && $expiresAt <= $now;
+    }
+
+    public static function attachmentIsAccessible(string $path, string $fullPath = ''): bool
+    {
+        ChatBox_Storage::ensureReady();
+        $path = self::normalizeAttachmentPath($path);
+        if ($path === '') {
+            return false;
+        }
+        $now = time();
+        $meta = self::attachmentMeta($path);
+        if ($meta) {
+            if ((int) ($meta['deletedAt'] ?? 0) > 0) {
+                return false;
+            }
+            if (self::attachmentIsExpiredMeta($meta, $now)) {
+                return false;
+            }
+            $owner = (int) ($meta['uid'] ?? 0);
+            if ($owner > 0 && !ChatBox_Util::userExists($owner)) {
+                return false;
+            }
+            $fs = $fullPath !== '' ? $fullPath : self::attachmentFsPath($path);
+            return $fs !== '' && is_file($fs);
+        }
+        // Backward compatible fallback: if the attachment is not indexed, fall back to file mtime.
+        $fs = $fullPath !== '' ? $fullPath : self::attachmentFsPath($path);
+        if ($fs === '' || !is_file($fs)) {
+            return false;
+        }
+        $mtime = (int) (@filemtime($fs) ?: 0);
+        return $mtime > 0 ? (time() - $mtime) <= self::ATTACHMENT_TTL : true;
+    }
+
+    private static function attachmentUsedBytes(int $uid, int $now): int
+    {
+        if ($uid <= 0) {
+            return 0;
+        }
+        $sum = 0;
+        foreach (self::attachmentsIndex() as $meta) {
+            if (!is_array($meta)) {
+                continue;
+            }
+            if ((int) ($meta['uid'] ?? 0) !== $uid) {
+                continue;
+            }
+            if ((int) ($meta['deletedAt'] ?? 0) > 0) {
+                continue;
+            }
+            if (self::attachmentIsExpiredMeta($meta, $now)) {
+                continue;
+            }
+            $size = (int) ($meta['size'] ?? 0);
+            if ($size > 0) {
+                $sum += $size;
+            }
+        }
+        return $sum;
+    }
+
+    public static function myAttachments(array $viewer, array $cfg): array
+    {
+        self::bootstrap($cfg);
+        $uid = (int) ($viewer['uid'] ?? 0);
+        if ($uid <= 0) {
+            return ['ok' => false, 'message' => '请先登录'];
+        }
+        $now = time();
+        $items = [];
+        foreach (self::attachmentsIndex() as $path => $meta) {
+            if (!is_array($meta)) {
+                continue;
+            }
+            if ((int) ($meta['uid'] ?? 0) !== $uid) {
+                continue;
+            }
+            if ((int) ($meta['deletedAt'] ?? 0) > 0) {
+                continue;
+            }
+            $createdAt = (int) ($meta['createdAt'] ?? 0);
+            $expiresAt = (int) ($meta['expiresAt'] ?? 0);
+            $valid = !self::attachmentIsExpiredMeta($meta, $now);
+            $items[] = [
+                'path' => (string) $path,
+                'name' => (string) ($meta['name'] ?? ''),
+                'kind' => (string) ($meta['kind'] ?? 'file'),
+                'size' => (int) ($meta['size'] ?? 0),
+                'createdAt' => $createdAt,
+                'createdAtText' => ChatBox_Util::formatTime($createdAt),
+                'expiresAt' => $expiresAt,
+                'expiresAtText' => $expiresAt > 0 ? ChatBox_Util::formatTime($expiresAt) : '',
+                'valid' => $valid,
+            ];
+        }
+        usort($items, function ($a, $b) {
+            return (int) ($b['createdAt'] ?? 0) <=> (int) ($a['createdAt'] ?? 0);
+        });
+        if (count($items) > 300) {
+            $items = array_slice($items, 0, 300);
+        }
+        return [
+            'ok' => true,
+            'quotaBytes' => self::ATTACHMENT_QUOTA,
+            'usedBytes' => self::attachmentUsedBytes($uid, $now),
+            'items' => $items,
+        ];
+    }
+
+    public static function deleteMyAttachment(array $viewer, string $path, array $cfg): array
+    {
+        self::bootstrap($cfg);
+        $uid = (int) ($viewer['uid'] ?? 0);
+        if ($uid <= 0) {
+            return ['ok' => false, 'message' => '请先登录'];
+        }
+        $path = self::normalizeAttachmentPath($path);
+        if ($path === '') {
+            return ['ok' => false, 'message' => '附件无效'];
+        }
+        $actorName = (string) ($viewer['screenName'] ?? '');
+        $updated = false;
+        $err = '';
+        self::updateAttachmentsIndex(function ($rows) use ($uid, $path, $actorName, &$updated, &$err) {
+            if (!isset($rows[$path]) || !is_array($rows[$path])) {
+                $err = '附件不存在';
+                return $rows;
+            }
+            $owner = (int) ($rows[$path]['uid'] ?? 0);
+            if ($owner !== $uid) {
+                $err = '无权限操作该附件';
+                return $rows;
+            }
+            $rows[$path]['deletedAt'] = time();
+            $rows[$path]['deletedBy'] = $uid;
+            $rows[$path]['deletedByScreenName'] = ChatBox_Util::cut(trim($actorName), 80);
+            $updated = true;
+            return $rows;
+        });
+        if (!$updated) {
+            return ['ok' => false, 'message' => $err !== '' ? $err : '删除失败'];
+        }
+        $fs = self::attachmentFsPath($path);
+        if ($fs !== '' && is_file($fs)) {
+            @unlink($fs);
+        }
+        return ['ok' => true, 'message' => '已删除'];
+    }
+
+    public static function clearMyAttachments(array $viewer, array $cfg): array
+    {
+        self::bootstrap($cfg);
+        $uid = (int) ($viewer['uid'] ?? 0);
+        if ($uid <= 0) {
+            return ['ok' => false, 'message' => '请先登录'];
+        }
+        $actorName = (string) ($viewer['screenName'] ?? '');
+        $paths = [];
+        $count = 0;
+        self::updateAttachmentsIndex(function ($rows) use ($uid, $actorName, &$paths, &$count) {
+            foreach ($rows as $path => $meta) {
+                if (!is_array($meta)) {
+                    continue;
+                }
+                if ((int) ($meta['uid'] ?? 0) !== $uid) {
+                    continue;
+                }
+                if ((int) ($meta['deletedAt'] ?? 0) > 0) {
+                    continue;
+                }
+                $rows[$path]['deletedAt'] = time();
+                $rows[$path]['deletedBy'] = $uid;
+                $rows[$path]['deletedByScreenName'] = ChatBox_Util::cut(trim($actorName), 80);
+                $paths[] = (string) $path;
+                $count++;
+            }
+            return $rows;
+        });
+        foreach ($paths as $p) {
+            $fs = self::attachmentFsPath($p);
+            if ($fs !== '' && is_file($fs)) {
+                @unlink($fs);
+            }
+        }
+        return ['ok' => true, 'message' => '已清空', 'cleared' => $count];
+    }
+
+    public static function invalidAttachmentsReport(array $cfg): array
+    {
+        self::bootstrap($cfg);
+        $now = time();
+        $existing = [];
+        foreach (ChatBox_Util::listUsers() as $u) {
+            $uid = (int) ($u['uid'] ?? 0);
+            if ($uid > 0) {
+                $existing[$uid] = true;
+            }
+        }
+        $items = [];
+        foreach (self::attachmentsIndex() as $path => $meta) {
+            if (!is_array($meta)) {
+                continue;
+            }
+            $reason = '';
+            if ((int) ($meta['deletedAt'] ?? 0) > 0) {
+                $reason = '已删除';
+            } elseif (self::attachmentIsExpiredMeta($meta, $now)) {
+                $reason = '已过期';
+            } else {
+                $owner = (int) ($meta['uid'] ?? 0);
+                if ($owner > 0 && empty($existing[$owner])) {
+                    $reason = '用户已删除';
+                } else {
+                    $fs = self::attachmentFsPath((string) $path);
+                    if ($fs === '' || !is_file($fs)) {
+                        $reason = '文件缺失';
+                    }
+                }
+            }
+            if ($reason === '') {
+                continue;
+            }
+            $createdAt = (int) ($meta['createdAt'] ?? 0);
+            $expiresAt = (int) ($meta['expiresAt'] ?? 0);
+            $items[] = [
+                'path' => (string) $path,
+                'uid' => (int) ($meta['uid'] ?? 0),
+                'name' => (string) ($meta['name'] ?? ''),
+                'size' => (int) ($meta['size'] ?? 0),
+                'kind' => (string) ($meta['kind'] ?? 'file'),
+                'createdAtText' => ChatBox_Util::formatTime($createdAt),
+                'expiresAtText' => $expiresAt > 0 ? ChatBox_Util::formatTime($expiresAt) : '',
+                'reason' => $reason,
+            ];
+        }
+        usort($items, function ($a, $b) {
+            return strcmp((string) ($b['createdAtText'] ?? ''), (string) ($a['createdAtText'] ?? ''));
+        });
+        return ['items' => $items, 'count' => count($items)];
+    }
+
+    public static function clearInvalidAttachments(array $viewer, array $cfg): array
+    {
+        self::bootstrap($cfg);
+        if (empty($viewer['isAdmin'])) {
+            return ['ok' => false, 'message' => '仅管理员可操作'];
+        }
+        $now = time();
+        $existing = [];
+        foreach (ChatBox_Util::listUsers() as $u) {
+            $uid = (int) ($u['uid'] ?? 0);
+            if ($uid > 0) {
+                $existing[$uid] = true;
+            }
+        }
+        $purge = [];
+        $count = 0;
+        self::updateAttachmentsIndex(function ($rows) use ($now, $existing, &$purge, &$count) {
+            foreach ($rows as $path => $meta) {
+                if (!is_array($meta)) {
+                    continue;
+                }
+                $invalid = false;
+                if ((int) ($meta['deletedAt'] ?? 0) > 0) {
+                    $invalid = true;
+                } elseif (self::attachmentIsExpiredMeta($meta, $now)) {
+                    $invalid = true;
+                } else {
+                    $owner = (int) ($meta['uid'] ?? 0);
+                    if ($owner > 0 && empty($existing[$owner])) {
+                        $invalid = true;
+                    } else {
+                        $fs = self::attachmentFsPath((string) $path);
+                        if ($fs === '' || !is_file($fs)) {
+                            $invalid = true;
+                        }
+                    }
+                }
+                if (!$invalid) {
+                    continue;
+                }
+                $purge[] = (string) $path;
+                unset($rows[$path]);
+                $count++;
+            }
+            return $rows;
+        });
+        foreach ($purge as $p) {
+            $fs = self::attachmentFsPath($p);
+            if ($fs !== '' && is_file($fs)) {
+                @unlink($fs);
+            }
+        }
+        return ['ok' => true, 'message' => '已清理', 'cleared' => $count];
     }
 
     private static function touchConversation(string $conversationId, array $message): void
@@ -1212,6 +2183,91 @@ class ChatBox_Service
         });
     }
 
+    private static function normalizeAvatarUrl(string $url): string
+    {
+        $url = trim($url);
+        if ($url === '') {
+            return '';
+        }
+        $url = preg_replace('/\\s+/u', '', $url);
+        if (!is_string($url) || $url === '') {
+            return '';
+        }
+        if (strlen($url) > 400) {
+            $url = substr($url, 0, 400);
+        }
+        if (!preg_match('#^https?://#i', $url)) {
+            return '';
+        }
+        if (preg_match('/[\\x00-\\x1f\\x7f]/', $url)) {
+            return '';
+        }
+        return $url;
+    }
+
+    public static function userSettings(int $uid): array
+    {
+        if ($uid <= 0) {
+            return ['avatarUrl' => ''];
+        }
+        if (isset(self::$userSettingsCache[$uid]) && is_array(self::$userSettingsCache[$uid])) {
+            return self::$userSettingsCache[$uid];
+        }
+        $rows = ChatBox_Storage::read('user_settings', []);
+        $avatarUrl = '';
+        if (is_array($rows)) {
+            $row = isset($rows[(string) $uid]) && is_array($rows[(string) $uid]) ? $rows[(string) $uid] : [];
+            $avatarUrl = self::normalizeAvatarUrl((string) ($row['avatarUrl'] ?? ''));
+        }
+        $settings = ['avatarUrl' => $avatarUrl];
+        self::$userSettingsCache[$uid] = $settings;
+        return $settings;
+    }
+
+    public static function updateUserSettings(int $uid, array $payload): array
+    {
+        if ($uid <= 0) {
+            return ['avatarUrl' => ''];
+        }
+        $avatarUrl = self::normalizeAvatarUrl((string) ($payload['avatarUrl'] ?? ''));
+        ChatBox_Storage::update('user_settings', [], function ($rows) use ($uid, $avatarUrl) {
+            if (!is_array($rows)) {
+                $rows = [];
+            }
+            $key = (string) $uid;
+            if ($avatarUrl === '') {
+                unset($rows[$key]);
+                return $rows;
+            }
+            $row = isset($rows[$key]) && is_array($rows[$key]) ? $rows[$key] : [];
+            $row['avatarUrl'] = $avatarUrl;
+            $row['updatedAt'] = time();
+            $rows[$key] = $row;
+            return $rows;
+        });
+        unset(self::$userSettingsCache[$uid]);
+        unset(self::$userSummaryCache[$uid]);
+        return self::userSettings($uid);
+    }
+
+    public static function userSummary(int $uid): array
+    {
+        if ($uid <= 0) {
+            return ChatBox_Util::userSummaryByUid($uid);
+        }
+        if (isset(self::$userSummaryCache[$uid]) && is_array(self::$userSummaryCache[$uid])) {
+            return self::$userSummaryCache[$uid];
+        }
+        $u = ChatBox_Util::userSummaryByUid($uid);
+        $settings = self::userSettings($uid);
+        $override = (string) ($settings['avatarUrl'] ?? '');
+        if ($override !== '') {
+            $u['avatar'] = $override;
+        }
+        self::$userSummaryCache[$uid] = $u;
+        return $u;
+    }
+
     public static function touchOnline(int $uid, string $conversationId): void
     {
         if ($uid <= 0 || $conversationId === '') {
@@ -1272,7 +2328,7 @@ class ChatBox_Service
             if ((int) $ts < (time() - self::TYPING_TTL)) {
                 continue;
             }
-            $u = ChatBox_Util::userSummaryByUid($uid);
+            $u = self::userSummary($uid);
             $out[] = ['uid' => $uid, 'screenName' => (string) ($u['screenName'] ?? ('用户#' . $uid))];
         }
         return $out;
@@ -1683,15 +2739,17 @@ class ChatBox_Service
         return ['ok' => true, 'message' => $untilTs > time() ? '禁言已设置' : '禁言已解除'];
     }
 
-    public static function recallMessage(array $viewer, array $cfg, string $conversationId, int $messageId): array
-    {
-        $uid = (int) ($viewer['uid'] ?? 0);
-        if ($uid <= 0) {
-            return ['ok' => false, 'message' => '请先登录'];
+	    public static function recallMessage(array $viewer, array $cfg, string $conversationId, int $messageId): array
+	    {
+	        $uid = (int) ($viewer['uid'] ?? 0);
+	        if ($uid <= 0) {
+	            return ['ok' => false, 'message' => '请先登录'];
         }
         $updated = false;
         $err = '';
-        ChatBox_Storage::updateMessages($conversationId, function ($rows) use ($uid, $viewer, $cfg, $messageId, &$updated, &$err) {
+        $actorName = (string) ($viewer['screenName'] ?? '');
+        $actorIsAdmin = !empty($viewer['isAdmin']);
+        ChatBox_Storage::updateMessages($conversationId, function ($rows) use ($uid, $actorName, $actorIsAdmin, $cfg, $messageId, &$updated, &$err) {
             if (!is_array($rows)) {
                 return [];
             }
@@ -1700,21 +2758,28 @@ class ChatBox_Service
                     continue;
                 }
                 $senderId = (int) ($row['senderId'] ?? 0);
-                $isAdmin = !empty($viewer['isAdmin']);
-                if (!$isAdmin && $senderId !== $uid) {
+                if (!$actorIsAdmin && $senderId !== $uid) {
                     $err = '只能撤回自己的消息';
                     return $rows;
                 }
+                if ($actorIsAdmin && $senderId !== $uid) {
+                    $u = self::userSummary($senderId);
+                    if (!empty($u['isAdmin'])) {
+                        $err = '不能撤回管理员消息';
+                        return $rows;
+                    }
+                }
                 $createdAt = (int) ($row['createdAt'] ?? 0);
                 $window = max(1, (int) ($cfg['recallWindowMins'] ?? 15)) * 60;
-                if (!$isAdmin && $createdAt > 0 && (time() - $createdAt) > $window) {
+                if (!$actorIsAdmin && $createdAt > 0 && (time() - $createdAt) > $window) {
                     $err = '已超过可撤回时限';
                     return $rows;
                 }
                 $rows[$idx]['status'] = 'recalled';
-                $rows[$idx]['content'] = '';
-                $rows[$idx]['attachments'] = [];
                 $rows[$idx]['updatedAt'] = time();
+                $rows[$idx]['recalledBy'] = $uid;
+                $rows[$idx]['recalledByScreenName'] = ChatBox_Util::cut(trim($actorName), 80);
+                $rows[$idx]['recalledByIsAdmin'] = $actorIsAdmin ? 1 : 0;
                 $updated = true;
                 return $rows;
             }
@@ -1724,18 +2789,105 @@ class ChatBox_Service
         if (!$updated) {
             return ['ok' => false, 'message' => $err !== '' ? $err : '撤回失败'];
         }
-        return ['ok' => true, 'message' => '消息已撤回'];
-    }
+	        $row = self::messageById($conversationId, $messageId);
+	        $payload = $row ? self::formatMessage($row, $viewer) : ['id' => $messageId, 'status' => 'recalled'];
+	        return ['ok' => true, 'message' => '消息已撤回', 'payload' => $payload];
+	    }
 
-    public static function deleteMessage(array $viewer, string $conversationId, int $messageId): array
-    {
-        $uid = (int) ($viewer['uid'] ?? 0);
+	    public static function editMessage(array $viewer, array $cfg, string $conversationId, int $messageId, string $content, array $attachments = []): array
+	    {
+	        self::bootstrap($cfg);
+	        $uid = (int) ($viewer['uid'] ?? 0);
+	        if ($uid <= 0) {
+	            return ['ok' => false, 'message' => '请先登录'];
+	        }
+	        if (empty($viewer['isAdmin'])) {
+	            return ['ok' => false, 'message' => '仅管理员可编辑公告'];
+	        }
+	        if (!self::canReadConversation($viewer, $conversationId, $cfg)) {
+	            return ['ok' => false, 'message' => '你没有访问该会话的权限'];
+	        }
+	        if (strpos($conversationId, 'ch:') !== 0) {
+	            return ['ok' => false, 'message' => '仅公告频道支持编辑'];
+	        }
+	        $ch = self::channelById((int) substr($conversationId, 3));
+	        if (!is_array($ch) || (string) ($ch['type'] ?? '') !== 'announcement') {
+	            return ['ok' => false, 'message' => '仅公告频道支持编辑'];
+	        }
+
+	        $content = ChatBox_Util::normalizeText($content, 6000);
+	        $attachments = self::normalizeAttachments($attachments);
+	        if ($content === '' && empty($attachments)) {
+	            return ['ok' => false, 'message' => '消息内容不能为空'];
+	        }
+
+	        $signals = ChatBox_Util::threatSignals($content);
+	        if (!empty($signals)) {
+	            ChatBox_Storage::appendLog('threat.log', 'threat_detected', [
+	                'uid' => $uid,
+	                'screenName' => (string) ($viewer['screenName'] ?? ''),
+	                'ip' => ChatBox_Util::clientIp(),
+	                'conversationId' => $conversationId,
+	                'signals' => $signals,
+	                'content' => ChatBox_Util::cut($content, 200),
+	                'ua' => ChatBox_Util::cut((string) ($_SERVER['HTTP_USER_AGENT'] ?? ''), 160),
+	                'op' => 'edit_message',
+	            ]);
+	        }
+
+	        $updated = false;
+	        $err = '';
+	        $actorName = (string) ($viewer['screenName'] ?? '');
+	        $now = time();
+	        ChatBox_Storage::updateMessages($conversationId, function ($rows) use ($uid, $actorName, $messageId, $content, $attachments, $now, &$updated, &$err) {
+	            if (!is_array($rows)) {
+	                return [];
+	            }
+	            foreach ($rows as $idx => $row) {
+	                if ((int) ($row['id'] ?? 0) !== $messageId) {
+	                    continue;
+	                }
+	                if ((string) ($row['status'] ?? 'active') !== 'active') {
+	                    $err = '该消息状态不可编辑';
+	                    return $rows;
+	                }
+	                $rows[$idx]['content'] = $content;
+	                $rows[$idx]['attachments'] = $attachments;
+	                $rows[$idx]['updatedAt'] = $now;
+	                $rows[$idx]['editedBy'] = $uid;
+	                $rows[$idx]['editedByScreenName'] = ChatBox_Util::cut(trim($actorName), 80);
+	                $updated = true;
+	                return $rows;
+	            }
+	            $err = '消息不存在';
+	            return $rows;
+	        });
+
+	        if (!$updated) {
+	            return ['ok' => false, 'message' => $err !== '' ? $err : '保存失败'];
+	        }
+
+	        $row = self::messageById($conversationId, $messageId);
+	        if ($row) {
+	            self::touchConversation($conversationId, $row);
+	        }
+	        $payload = $row ? self::formatMessage($row, $viewer) : ['id' => $messageId, 'status' => 'active', 'content' => $content, 'updatedAt' => $now];
+	        return ['ok' => true, 'message' => '保存成功', 'payload' => $payload];
+	    }
+
+	    public static function deleteMessage(array $viewer, string $conversationId, int $messageId): array
+	    {
+	        $uid = (int) ($viewer['uid'] ?? 0);
         if ($uid <= 0) {
             return ['ok' => false, 'message' => '请先登录'];
         }
+        if (empty($viewer['isAdmin'])) {
+            return ['ok' => false, 'message' => '仅管理员可删除消息'];
+        }
         $updated = false;
         $err = '';
-        ChatBox_Storage::updateMessages($conversationId, function ($rows) use ($uid, $viewer, $messageId, &$updated, &$err) {
+        $actorName = (string) ($viewer['screenName'] ?? '');
+        ChatBox_Storage::updateMessages($conversationId, function ($rows) use ($uid, $actorName, $messageId, &$updated, &$err) {
             if (!is_array($rows)) {
                 return [];
             }
@@ -1743,15 +2895,10 @@ class ChatBox_Service
                 if ((int) ($row['id'] ?? 0) !== $messageId) {
                     continue;
                 }
-                $senderId = (int) ($row['senderId'] ?? 0);
-                if (empty($viewer['isAdmin']) && $senderId !== $uid) {
-                    $err = '只能删除自己的消息';
-                    return $rows;
-                }
                 $rows[$idx]['status'] = 'deleted';
-                $rows[$idx]['content'] = '';
-                $rows[$idx]['attachments'] = [];
                 $rows[$idx]['updatedAt'] = time();
+                $rows[$idx]['deletedBy'] = $uid;
+                $rows[$idx]['deletedByScreenName'] = ChatBox_Util::cut(trim($actorName), 80);
                 $updated = true;
                 return $rows;
             }
@@ -1761,7 +2908,7 @@ class ChatBox_Service
         if (!$updated) {
             return ['ok' => false, 'message' => $err !== '' ? $err : '删除失败'];
         }
-        return ['ok' => true, 'message' => '消息已删除'];
+        return ['ok' => true, 'message' => '消息已删除', 'payload' => ['id' => $messageId, 'status' => 'deleted']];
     }
 
     public static function upload(array $viewer, array $cfg, array $file): array
@@ -1778,6 +2925,11 @@ class ChatBox_Service
         $size = (int) ($file['size'] ?? 0);
         if ($size <= 0 || $size > $maxBytes) {
             return ['ok' => false, 'message' => '文件大小超出限制'];
+        }
+        $now = time();
+        $used = self::attachmentUsedBytes($uid, $now);
+        if ($used + $size > self::ATTACHMENT_QUOTA) {
+            return ['ok' => false, 'message' => '附件容量已满（每人 1GB），请先清理后再上传'];
         }
 
         $name = ChatBox_Util::sanitizeFilename((string) ($file['name'] ?? 'file'));
@@ -1815,6 +2967,21 @@ class ChatBox_Service
             return ['ok' => false, 'message' => '保存文件失败'];
         }
         $relative = 'storage/uploads/' . $sub . '/' . $target;
+        $url = ChatBox_Util::actionUrl(['do' => 'file', 'path' => $relative]);
+        self::updateAttachmentsIndex(function ($rows) use ($relative, $uid, $name, $mime, $size, $kind, $now) {
+            $rows[$relative] = [
+                'path' => $relative,
+                'uid' => $uid,
+                'name' => $name,
+                'mime' => ChatBox_Util::cut((string) $mime, 80),
+                'size' => $size,
+                'kind' => $kind,
+                'createdAt' => $now,
+                'expiresAt' => $now + self::ATTACHMENT_TTL,
+                'deletedAt' => 0,
+            ];
+            return $rows;
+        });
         return [
             'ok' => true,
             'message' => '上传成功',
@@ -1822,12 +2989,13 @@ class ChatBox_Service
                 'id' => ChatBox_Util::randomHex(10),
                 'name' => $name,
                 'path' => $relative,
-                'url' => ChatBox_Util::pluginUrl($relative),
+                'url' => $url,
                 'mime' => $mime,
                 'size' => $size,
                 'kind' => $kind,
                 'uploaderId' => $uid,
-                'createdAt' => time(),
+                'createdAt' => $now,
+                'expiresAt' => $now + self::ATTACHMENT_TTL,
             ],
         ];
     }
@@ -1900,7 +3068,7 @@ class ChatBox_Service
                     break;
                 }
             }
-            $u = ChatBox_Util::userSummaryByUid($peer);
+            $u = self::userSummary($peer);
             return (string) ($u['screenName'] ?? ('用户#' . $peer));
         }
         return (string) ($conv['title'] ?? '群聊');
@@ -2156,7 +3324,7 @@ class ChatBox_Service
 
     public static function exportData(): array
     {
-        $files = ['channels', 'channel_members', 'conversations', 'reads', 'restrictions', 'webhooks', 'moderation', 'keyword_subscriptions'];
+        $files = ['channels', 'channel_members', 'conversations', 'reads', 'restrictions', 'webhooks', 'moderation', 'keyword_subscriptions', 'user_settings'];
         $out = [];
         foreach ($files as $file) {
             $out[$file] = ChatBox_Storage::read($file, []);
@@ -2206,13 +3374,15 @@ class ChatBox_Service
             return;
         }
         $convId = self::channelConversationId((int) ($channel['id'] ?? 0));
+        $author = $authorUid > 0 ? self::userSummary($authorUid) : [];
+        $fallbackAvatar = ChatBox_Util::avatarByEmail($authorName . '@guest.local');
         $message = [
             'id' => ChatBox_Storage::nextId('nextMessageId'),
             'conversationId' => $convId,
             'senderId' => $authorUid > 0 ? $authorUid : 0,
-            'senderName' => $authorUid > 0 ? (string) (ChatBox_Util::userSummaryByUid($authorUid)['name'] ?? $authorName) : $authorName,
-            'senderScreenName' => $authorUid > 0 ? (string) (ChatBox_Util::userSummaryByUid($authorUid)['screenName'] ?? $authorName) : $authorName,
-            'senderAvatar' => $authorUid > 0 ? (string) (ChatBox_Util::userSummaryByUid($authorUid)['avatar'] ?? ChatBox_Util::avatarByEmail($authorName . '@guest.local')) : ChatBox_Util::avatarByEmail($authorName . '@guest.local'),
+            'senderName' => $authorUid > 0 ? (string) ($author['name'] ?? $authorName) : $authorName,
+            'senderScreenName' => $authorUid > 0 ? (string) ($author['screenName'] ?? $authorName) : $authorName,
+            'senderAvatar' => $authorUid > 0 ? (string) ($author['avatar'] ?? $fallbackAvatar) : $fallbackAvatar,
             'content' => ChatBox_Util::normalizeText('[评论互通] ' . trim($content), 6000),
             'format' => 'plain',
             'attachments' => [],

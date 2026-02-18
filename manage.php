@@ -20,6 +20,7 @@ if (!is_array($channels)) {
 }
 $pending = ChatBox_Service::pendingModeration();
 $webhooks = ChatBox_Service::listWebhooks();
+$threatLines = ChatBox_Storage::readLog('threat.log', 120);
 $users = ChatBox_Util::listUsers();
 $conversations = ChatBox_Storage::read('conversations', []);
 if (!is_array($conversations)) {
@@ -64,11 +65,38 @@ $msg = (string) $request->get('cb_msg', '');
 $msgType = (string) $request->get('cb_type', 'success');
 $storage = (array) ($stats['storage'] ?? []);
 $storagePath = (string) ($storage['storageDir'] ?? (__DIR__ . '/storage'));
+$invalidAttachments = ChatBox_Service::invalidAttachmentsReport($cfg);
+$invalidAttachmentItems = is_array($invalidAttachments['items'] ?? null) ? $invalidAttachments['items'] : [];
 
 function cb_h($value): string
 {
     return htmlspecialchars((string) $value, ENT_QUOTES, 'UTF-8');
 }
+
+$threatEvents = [];
+foreach ((array) $threatLines as $line) {
+    $line = trim((string) $line);
+    if ($line === '') {
+        continue;
+    }
+    if (!preg_match('/^\\[([^\\]]+)\\]\\s+([^\\s]+)\\s+(\\{.*\\})\\s*$/u', $line, $m)) {
+        continue;
+    }
+    $ctx = json_decode((string) ($m[3] ?? ''), true);
+    if (!is_array($ctx)) {
+        $ctx = [];
+    }
+    $threatEvents[] = [
+        'time' => (string) ($m[1] ?? ''),
+        'uid' => (int) ($ctx['uid'] ?? 0),
+        'screenName' => (string) ($ctx['screenName'] ?? ''),
+        'ip' => (string) ($ctx['ip'] ?? ''),
+        'conversationId' => (string) ($ctx['conversationId'] ?? ''),
+        'signals' => is_array($ctx['signals'] ?? null) ? $ctx['signals'] : [],
+        'content' => (string) ($ctx['content'] ?? ''),
+    ];
+}
+$threatEvents = array_reverse($threatEvents);
 ?>
 
 <style>
@@ -261,6 +289,84 @@ function cb_h($value): string
                                                 </form>
                                             </div>
                                         </td>
+                                    </tr>
+                                <?php endforeach; ?>
+                            <?php endif; ?>
+                            </tbody>
+                        </table>
+                    </div>
+                </section>
+
+                <section class="sm-card">
+                    <h3 class="sm-title">威胁监测</h3>
+                    <div class="sm-k">记录可疑 XSS / 危险协议等内容（UID / 用户名 / IP / 时间）。</div>
+                    <div class="sm-table-wrap" style="margin-top:10px">
+                        <table class="sm-table">
+                            <thead>
+                            <tr>
+                                <th>时间</th>
+                                <th>UID</th>
+                                <th>用户</th>
+                                <th>IP</th>
+                                <th>会话</th>
+                                <th>命中</th>
+                                <th>内容</th>
+                            </tr>
+                            </thead>
+                            <tbody>
+                            <?php if (empty($threatEvents)): ?>
+                                <tr><td colspan="7">暂无威胁记录</td></tr>
+                            <?php else: ?>
+                                <?php foreach ($threatEvents as $ev): ?>
+                                    <tr>
+                                        <td><?php echo cb_h((string) ($ev['time'] ?? '')); ?></td>
+                                        <td><span class="sm-code"><?php echo (int) ($ev['uid'] ?? 0); ?></span></td>
+                                        <td><?php echo cb_h((string) ($ev['screenName'] ?? '')); ?></td>
+                                        <td><span class="sm-code"><?php echo cb_h((string) ($ev['ip'] ?? '')); ?></span></td>
+                                        <td><span class="sm-code"><?php echo cb_h((string) ($ev['conversationId'] ?? '')); ?></span></td>
+                                        <td><?php echo cb_h(is_array($ev['signals'] ?? null) ? implode(', ', (array) $ev['signals']) : ''); ?></td>
+                                        <td><?php echo cb_h((string) ($ev['content'] ?? '')); ?></td>
+                                    </tr>
+                                <?php endforeach; ?>
+                            <?php endif; ?>
+                            </tbody>
+                        </table>
+                    </div>
+                </section>
+
+                <section class="sm-card">
+                    <h3 class="sm-title">失效附件</h3>
+                    <div class="sm-k">附件有效期 7 天；被删除用户的附件将自动失效。可在此一键清理释放空间。</div>
+                    <div class="sm-row" style="margin-top:10px">
+                        <form method="post" action="<?php echo cb_h($actionUrl); ?>">
+                            <input type="hidden" name="do" value="admin_clear_invalid_attachments">
+                            <button type="submit" class="sm-btn danger" onclick="return confirm('确认清理所有失效附件？');">一键清理失效附件</button>
+                        </form>
+                    </div>
+                    <div class="sm-table-wrap" style="margin-top:10px">
+                        <table class="sm-table">
+                            <thead>
+                            <tr>
+                                <th>原因</th>
+                                <th>UID</th>
+                                <th>名称</th>
+                                <th>上传</th>
+                                <th>过期</th>
+                                <th>路径</th>
+                            </tr>
+                            </thead>
+                            <tbody>
+                            <?php if (empty($invalidAttachmentItems)): ?>
+                                <tr><td colspan="6">暂无失效附件</td></tr>
+                            <?php else: ?>
+                                <?php foreach ($invalidAttachmentItems as $it): ?>
+                                    <tr>
+                                        <td><?php echo cb_h((string) ($it['reason'] ?? '')); ?></td>
+                                        <td><span class="sm-code"><?php echo (int) ($it['uid'] ?? 0); ?></span></td>
+                                        <td><?php echo cb_h((string) ($it['name'] ?? '')); ?></td>
+                                        <td><?php echo cb_h((string) ($it['createdAtText'] ?? '')); ?></td>
+                                        <td><?php echo cb_h((string) ($it['expiresAtText'] ?? '')); ?></td>
+                                        <td><span class="sm-code"><?php echo cb_h((string) ($it['path'] ?? '')); ?></span></td>
                                     </tr>
                                 <?php endforeach; ?>
                             <?php endif; ?>

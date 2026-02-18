@@ -4,7 +4,7 @@
  *
  * @package ChatBox
  * @author 寒士杰克
- * @version 0.1.26
+ * @version 0.1.36
  * @link https://www.hansjack.com/
  */
 
@@ -18,7 +18,7 @@ require_once __DIR__ . '/includes/Service.php';
 
 class ChatBox_Plugin implements Typecho_Plugin_Interface
 {
-    private const VERSION = '0.1.26';
+    private const VERSION = '0.1.36';
     private static bool $footerRendered = false;
 
     public static function activate()
@@ -175,10 +175,13 @@ class ChatBox_Plugin implements Typecho_Plugin_Interface
             $postTitle = (string) ($archive->title ?? '');
         }
 
+        $vendorCss = ChatBox_Util::pluginUrl('assets/vendor/fancybox/fancybox.css?v=' . self::VERSION);
+        $vendorJs = ChatBox_Util::pluginUrl('assets/vendor/fancybox/fancybox.umd.js?v=' . self::VERSION);
         $css = ChatBox_Util::pluginUrl('assets/chatbox.css?v=' . self::VERSION);
         $js = ChatBox_Util::pluginUrl('assets/chatbox.js?v=' . self::VERSION);
         $action = ChatBox_Util::actionUrl();
 
+        echo '<link rel="stylesheet" href="' . htmlspecialchars($vendorCss, ENT_QUOTES, 'UTF-8') . '">';
         echo '<link rel="stylesheet" href="' . htmlspecialchars($css, ENT_QUOTES, 'UTF-8') . '">';
         echo '<div id="chatbox-root"'
             . ' data-chatbox-action="' . htmlspecialchars($action, ENT_QUOTES, 'UTF-8') . '"'
@@ -187,6 +190,7 @@ class ChatBox_Plugin implements Typecho_Plugin_Interface
             . ' data-chatbox-guest-mode="' . htmlspecialchars((string) ($cfg['guestMode'] ?? 'readonly'), ENT_QUOTES, 'UTF-8') . '"'
             . ' data-chatbox-version="' . self::VERSION . '"'
             . '></div>';
+        echo '<script src="' . htmlspecialchars($vendorJs, ENT_QUOTES, 'UTF-8') . '" defer></script>';
         echo '<script src="' . htmlspecialchars($js, ENT_QUOTES, 'UTF-8') . '" defer></script>';
     }
 

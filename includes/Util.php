@@ -177,6 +177,24 @@ class ChatBox_Util
         if ($ts <= 0) {
             return '-';
         }
+        // Typecho stores timestamps as unix seconds, but formats dates via its own timezone offset logic.
+        // Using plain `date()` here will follow the server's PHP timezone, which can be off by 8 hours (UTC vs UTC+8).
+        try {
+            static $tzInited = false;
+            if (!$tzInited && class_exists('Typecho_Date') && class_exists('Helper')) {
+                $options = Helper::options();
+                if ($options && isset($options->timezone)) {
+                    Typecho_Date::setTimezoneOffset((int) $options->timezone);
+                }
+                $tzInited = true;
+            }
+            if (class_exists('Typecho_Date')) {
+                $d = new Typecho_Date($ts);
+                return $d->format('Y-m-d H:i:s');
+            }
+        } catch (Throwable $e) {
+            // fall back to server timezone
+        }
         return date('Y-m-d H:i:s', $ts);
     }
 
@@ -192,16 +210,178 @@ class ChatBox_Util
             return '';
         }
 
-        $safe = htmlspecialchars($raw, ENT_QUOTES, 'UTF-8');
-        $safe = preg_replace('/```([\s\S]*?)```/u', '<pre><code>$1</code></pre>', $safe);
-        $safe = preg_replace('/`([^`]+)`/u', '<code>$1</code>', $safe);
-        $safe = preg_replace('/\*\*([^*]+)\*\*/u', '<strong>$1</strong>', $safe);
-        $safe = preg_replace('/\*([^*]+)\*/u', '<em>$1</em>', $safe);
-        $safe = preg_replace('/\[(.+?)\]\((https?:\/\/[^\s)]+)\)/u', '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>', $safe);
-        $safe = preg_replace('/(^|\s)(https?:\/\/[^\s<]+)/u', '$1<a href="$2" target="_blank" rel="noopener noreferrer">$2</a>', $safe);
-        $safe = nl2br((string) $safe);
+        $safe = htmlspecialchars(str_replace(["\r\n", "\r"], "\n", $raw), ENT_QUOTES, 'UTF-8');
+        $lines = explode("\n", $safe);
 
-        return (string) $safe;
+        $out = [];
+        $para = [];
+        $listType = '';
+        $inCode = false;
+        $codeLang = '';
+        $codeLines = [];
+
+        $flushPara = function () use (&$para, &$out) {
+            if (empty($para)) {
+                return;
+            }
+            $out[] = '<p>' . implode('<br>', $para) . '</p>';
+            $para = [];
+        };
+
+        $closeList = function () use (&$listType, &$out) {
+            if ($listType === '') {
+                return;
+            }
+            $out[] = $listType === 'ol' ? '</ol>' : '</ul>';
+            $listType = '';
+        };
+
+        $openList = function (string $type) use (&$listType, &$out, &$closeList) {
+            if ($listType === $type) {
+                return;
+            }
+            $closeList();
+            if ($type === 'ol') {
+                $out[] = '<ol class="cb-md-list">';
+            } elseif ($type === 'task') {
+                $out[] = '<ul class="cb-md-list cb-md-task-list">';
+            } else {
+                $out[] = '<ul class="cb-md-list">';
+            }
+            $listType = $type;
+        };
+
+        $flushCode = function () use (&$inCode, &$codeLang, &$codeLines, &$out) {
+            if (!$inCode) {
+                return;
+            }
+            $lang = $codeLang !== '' ? ' class="language-' . $codeLang . '"' : '';
+            $out[] = '<pre class="cb-md-code"><code' . $lang . '>' . implode("\n", $codeLines) . '</code></pre>';
+            $inCode = false;
+            $codeLang = '';
+            $codeLines = [];
+        };
+
+        foreach ($lines as $line) {
+            // fenced code blocks
+            if ($inCode) {
+                if (preg_match('/^```/u', $line)) {
+                    $flushCode();
+                } else {
+                    $codeLines[] = $line;
+                }
+                continue;
+            }
+
+            if (preg_match('/^```\\s*([A-Za-z0-9_-]+)?\\s*$/u', $line, $m)) {
+                $flushPara();
+                $closeList();
+                $inCode = true;
+                $codeLang = isset($m[1]) ? trim((string) $m[1]) : '';
+                $codeLines = [];
+                continue;
+            }
+
+            if (trim($line) === '') {
+                $flushPara();
+                $closeList();
+                continue;
+            }
+
+            // task list: - [ ] item / - [x] item
+            if (preg_match('/^\\s*[-*+]\\s+\\[( |x|X)\\]\\s+(.*)$/u', $line, $m)) {
+                $flushPara();
+                $openList('task');
+                $done = strtolower((string) $m[1]) === 'x';
+                $text = self::mdInline(trim((string) $m[2]));
+                $out[] = '<li class="cb-md-task' . ($done ? ' is-done' : '') . '"><span class="cb-md-task-box" aria-hidden="true"></span><span class="cb-md-task-text">' . $text . '</span></li>';
+                continue;
+            }
+
+            // ordered list: 1. item
+            if (preg_match('/^\\s*\\d+\\.\\s+(.*)$/u', $line, $m)) {
+                $flushPara();
+                $openList('ol');
+                $out[] = '<li>' . self::mdInline(trim((string) $m[1])) . '</li>';
+                continue;
+            }
+
+            // unordered list: - item
+            if (preg_match('/^\\s*[-*+]\\s+(.*)$/u', $line, $m)) {
+                $flushPara();
+                $openList('ul');
+                $out[] = '<li>' . self::mdInline(trim((string) $m[1])) . '</li>';
+                continue;
+            }
+
+            $closeList();
+            $para[] = self::mdInline(rtrim($line));
+        }
+
+        if ($inCode) {
+            $flushCode();
+        }
+        $flushPara();
+        $closeList();
+
+        return '<div class="cb-md">' . implode("\n", $out) . '</div>';
+    }
+
+    private static function mdInline(string $text): string
+    {
+        if ($text === '') {
+            return '';
+        }
+
+        // Protect inline code spans from other inline rules.
+        $code = [];
+        $text = (string) preg_replace_callback('/`([^`]+)`/u', function ($m) use (&$code) {
+            $idx = count($code);
+            $code[$idx] = '<code>' . $m[1] . '</code>';
+            return '{{CB_CODE_' . $idx . '}}';
+        }, $text);
+
+        // Images: ![alt](url)
+        $text = (string) preg_replace_callback('/!\\[([^\\]]*)\\]\\((https?:\\/\\/[^\\s)]+)\\)/u', function ($m) {
+            $alt = (string) ($m[1] ?? '');
+            $url = (string) ($m[2] ?? '');
+            $caption = $alt !== '' ? $alt : '图片';
+            return '<a class="cb-md-image" href="' . $url . '" data-fancybox="cb-md" data-caption="' . $caption . '"><img class="cb-md-img" src="' . $url . '" alt="' . $caption . '" loading="lazy"></a>';
+        }, $text);
+
+        // Links: [text](url)
+        $text = (string) preg_replace_callback('/(?<!\\!)\\[([^\\]]+?)\\]\\((https?:\\/\\/[^\\s)]+)\\)/u', function ($m) {
+            $label = (string) ($m[1] ?? '');
+            $url = (string) ($m[2] ?? '');
+            return '<a href="' . $url . '" target="_blank" rel="noopener noreferrer">' . $label . '</a>';
+        }, $text);
+
+        // Bold/italic
+        $text = (string) preg_replace('/\\*\\*([^*]+)\\*\\*/u', '<strong>$1</strong>', $text);
+        $text = (string) preg_replace('/(?<!\\*)\\*([^*]+)\\*(?!\\*)/u', '<em>$1</em>', $text);
+
+        // Protect existing tags to avoid autolink inside attributes.
+        $tags = [];
+        $text = (string) preg_replace_callback('/<[^>]+>/u', function ($m) use (&$tags) {
+            $idx = count($tags);
+            $tags[$idx] = $m[0];
+            return '{{CB_TAG_' . $idx . '}}';
+        }, $text);
+
+        // Auto-link plain URLs
+        $text = (string) preg_replace(
+            '/(^|\\s)(https?:\\/\\/[^\\s<]+)/u',
+            '$1<a href="$2" target="_blank" rel="noopener noreferrer">$2</a>',
+            $text
+        );
+
+        foreach ($tags as $idx => $tag) {
+            $text = str_replace('{{CB_TAG_' . $idx . '}}', (string) $tag, $text);
+        }
+        foreach ($code as $idx => $html) {
+            $text = str_replace('{{CB_CODE_' . $idx . '}}', (string) $html, $text);
+        }
+        return $text;
     }
 
     public static function containsKeywords(string $text, array $keywords, ?string &$hit = null): bool
@@ -250,8 +430,62 @@ class ChatBox_Util
 
     public static function avatarByEmail(string $email): string
     {
-        $hash = md5(strtolower(trim($email)));
-        return 'https://www.gravatar.com/avatar/' . $hash . '?s=80&d=identicon';
+        $mail = strtolower(trim($email));
+        $hash = md5($mail);
+        $prefix = defined('__TYPECHO_GRAVATAR_PREFIX__') ? (string) __TYPECHO_GRAVATAR_PREFIX__ : 'https://cdn.sep.cc/avatar/';
+        $prefix = rtrim($prefix, '/') . '/';
+        $base = $prefix . $hash;
+        $qs = http_build_query(['s' => 80, 'd' => 'identicon', 'r' => 'g'], '', '&', PHP_QUERY_RFC3986);
+        return $qs !== '' ? ($base . '?' . $qs) : $base;
+    }
+
+    public static function clientIp(): string
+    {
+        $candidates = [
+            'HTTP_CF_CONNECTING_IP',
+            'HTTP_X_REAL_IP',
+            'HTTP_X_FORWARDED_FOR',
+            'REMOTE_ADDR',
+        ];
+        foreach ($candidates as $key) {
+            $raw = trim((string) ($_SERVER[$key] ?? ''));
+            if ($raw === '') {
+                continue;
+            }
+            if ($key === 'HTTP_X_FORWARDED_FOR') {
+                $parts = array_map('trim', explode(',', $raw));
+                $raw = (string) ($parts[0] ?? '');
+            }
+            if ($raw !== '' && filter_var($raw, FILTER_VALIDATE_IP)) {
+                return $raw;
+            }
+        }
+        return '';
+    }
+
+    public static function threatSignals(string $text): array
+    {
+        $text = trim($text);
+        if ($text === '') {
+            return [];
+        }
+        $signals = [];
+        $rules = [
+            'script_tag' => '/<\\s*script\\b/i',
+            'iframe_tag' => '/<\\s*iframe\\b/i',
+            'svg_tag' => '/<\\s*svg\\b/i',
+            'event_handler' => '/\\bon[a-z]+\\s*=/i',
+            'javascript_url' => '/javascript\\s*:/i',
+            'data_url' => '/data\\s*:/i',
+            'base64_payload' => '/base64\\s*,/i',
+        ];
+        foreach ($rules as $name => $re) {
+            if (preg_match($re, $text)) {
+                $signals[] = $name;
+            }
+        }
+        $signals = array_values(array_unique($signals));
+        return count($signals) > 12 ? array_slice($signals, 0, 12) : $signals;
     }
 
     public static function userSummaryByUid(int $uid): array
@@ -302,6 +536,27 @@ class ChatBox_Util
             'isAdmin' => $group === 'administrator',
             'avatar' => self::avatarByEmail($mail),
         ];
+    }
+
+    public static function userExists(int $uid): bool
+    {
+        static $cache = [];
+        if ($uid <= 0) {
+            return false;
+        }
+        if (isset($cache[$uid])) {
+            return (bool) $cache[$uid];
+        }
+        $db = Typecho_Db::get();
+        $row = $db->fetchRow(
+            $db->select('uid')
+                ->from('table.users')
+                ->where('uid = ?', $uid)
+                ->limit(1)
+        );
+        $ok = is_array($row) && (int) ($row['uid'] ?? 0) === $uid;
+        $cache[$uid] = $ok ? 1 : 0;
+        return $ok;
     }
 
     public static function listUsers(): array
